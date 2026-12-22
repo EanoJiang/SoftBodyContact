@@ -1,0 +1,158 @@
+// Params: rim, spread, anti-fold, support. Flags: enabled, heatmap, heatmap cm, rim width ratio.
+// Six float4s per collider: center/radius, axes/half extents, shape/bevel/strength/band, approach/confidence.
+// Neighbor and canonical IDs address the full LOD across section boundaries.
+uint {DataInterfaceName}_NumVertices;
+uint {DataInterfaceName}_BaseVertex;
+uint {DataInterfaceName}_NumColliders;
+float4 {DataInterfaceName}_GlobalParams;
+float4 {DataInterfaceName}_GlobalFlags;
+StructuredBuffer<float4> {DataInterfaceName}_SoftMaterials;
+StructuredBuffer<uint> {DataInterfaceName}_CanonicalVertex;
+StructuredBuffer<float3> {DataInterfaceName}_RestPositions;
+StructuredBuffer<uint> {DataInterfaceName}_GeodesicNeighborCounts;
+StructuredBuffer<uint> {DataInterfaceName}_GeodesicNeighborIds;
+StructuredBuffer<float> {DataInterfaceName}_GeodesicNeighborDists;
+StructuredBuffer<uint> {DataInterfaceName}_OneRingNeighborCounts;
+StructuredBuffer<uint> {DataInterfaceName}_OneRingNeighborIds;
+StructuredBuffer<float4> {DataInterfaceName}_Colliders;
+
+uint ReadNumVertices_{DataInterfaceName}() { return {DataInterfaceName}_NumVertices; }
+
+float4 ReadGlobalParams_{DataInterfaceName}()
+{
+	return {DataInterfaceName}_GlobalParams;
+}
+
+float4 ReadGlobalFlags_{DataInterfaceName}()
+{
+	return {DataInterfaceName}_GlobalFlags;
+}
+
+float4 ReadSoftMaterial_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_SoftMaterials[V];
+}
+
+uint ReadCanonicalVertex_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_CanonicalVertex[V];
+}
+
+float3 ReadRestPosition_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_RestPositions[V];
+}
+
+uint ReadNumColliders_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	return {DataInterfaceName}_NumColliders;
+}
+
+uint ReadNumGeodesicNeighbors_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_GeodesicNeighborCounts[V];
+}
+
+uint ReadNumOneRingNeighbors_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_OneRingNeighborCounts[V];
+}
+
+float4 ReadColliderPosRadius_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumColliders_{DataInterfaceName}(Vertex)) return 0;
+	return {DataInterfaceName}_Colliders[I*6+0];
+}
+
+float4 ReadColliderAxisX_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumColliders_{DataInterfaceName}(Vertex)) return 0;
+	return {DataInterfaceName}_Colliders[I*6+1];
+}
+
+float4 ReadColliderAxisY_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumColliders_{DataInterfaceName}(Vertex)) return 0;
+	return {DataInterfaceName}_Colliders[I*6+2];
+}
+
+float4 ReadColliderAxisZ_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumColliders_{DataInterfaceName}(Vertex)) return 0;
+	return {DataInterfaceName}_Colliders[I*6+3];
+}
+
+float4 ReadColliderMeta_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumColliders_{DataInterfaceName}(Vertex)) return 0;
+	return {DataInterfaceName}_Colliders[I*6+4];
+}
+
+float4 ReadColliderApproach_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumColliders_{DataInterfaceName}(Vertex)) return 0;
+	return {DataInterfaceName}_Colliders[I*6+5];
+}
+
+uint ReadGeodesicNeighborId_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumGeodesicNeighbors_{DataInterfaceName}(Vertex)) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_GeodesicNeighborIds[V*16+I];
+}
+
+float ReadGeodesicNeighborDist_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumGeodesicNeighbors_{DataInterfaceName}(Vertex)) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_GeodesicNeighborDists[V*16+I];
+}
+
+uint ReadOneRingNeighborId_{DataInterfaceName}(uint Vertex, uint I)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	if (I >= ReadNumOneRingNeighbors_{DataInterfaceName}(Vertex)) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_OneRingNeighborIds[V*8+I];
+}
+
+float4 {DataInterfaceName}_SolverFlags;
+float4 ReadSolverFlags_{DataInterfaceName}()
+{
+	return {DataInterfaceName}_SolverFlags;
+}
+
+StructuredBuffer<float4> {DataInterfaceName}_PreSolvedDeltas;
+float4 ReadPreSolvedDelta_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_PreSolvedDeltas[{DataInterfaceName}_SolverFlags.w>.5 ? V : 0];
+}
+
+StructuredBuffer<uint> {DataInterfaceName}_VertexSector;
+uint ReadVertexSector_{DataInterfaceName}(uint Vertex)
+{
+	if (Vertex >= {DataInterfaceName}_NumVertices) return 0;
+	uint V = Vertex + {DataInterfaceName}_BaseVertex;
+	return {DataInterfaceName}_VertexSector[V];
+}

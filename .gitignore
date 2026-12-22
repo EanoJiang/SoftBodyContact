@@ -1,0 +1,16 @@
+/Binaries/
+/Intermediate/
+/DerivedDataCache/
+/Saved/
+/Plugins/*/Binaries/
+/Plugins/*/Intermediate/
+/.vs/
+/.idea/
+*.sln
+*.suo
+*.VC.db
+*.opensdf
+*.sdf
+__pycache__/
+*.pyc
+*.log

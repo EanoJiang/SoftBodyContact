@@ -1,0 +1,8 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0",
+  "FriendlyName": "Soft Body Contact Deformer",
+  "Modules": [{"Name":"SoftBodyContactDeformer","Type":"Runtime","LoadingPhase":"PostConfigInit"}],
+  "Plugins": [{"Name":"DeformerGraph","Enabled":true},{"Name":"ComputeFramework","Enabled":true}]
+}
