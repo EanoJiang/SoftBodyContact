@@ -2,24 +2,26 @@
 #include "GameFramework/HUD.h"
 #include "SoftContactDemoStage.h"
 #include "SoftContactDemoHUD.generated.h"
+
+class SSoftContactWorkbench;
+
 UCLASS()
 class SOFTBODYCONTACTDEFORMER_API ASoftContactDemoHUD : public AHUD
 {
-    GENERATED_BODY()
+	GENERATED_BODY()
 public:
-    void DrawHUD() override;
-    bool Pointer(ASoftContactDemoStage& Stage,FVector2D Pixel,bool Pressed,bool Held);
+	void BeginPlay() override;
+	void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	void DrawHUD() override;
+
+	// Legacy helper kept for existing SoftUxTest compatibility
+	bool Pointer(ASoftContactDemoStage& Stage, FVector2D Pixel, bool Pressed, bool Held);
+	bool HasMountedWorkbench() const { return Workbench.IsValid(); }
+
 private:
-    using ESlider=ASoftContactDemoStage::ESlider;
-    struct FRegion
-    {
-        FBox2D Rect;
-        FKey Key;
-        ESlider Slider=ESlider::None;
-        int32 Choice=-1;
-    };
-    TArray<FRegion> Regions;
-    FRegion Captured;
-    bool Consumed=false;
-    FVector2D PixelScale=FVector2D(1,1);
+	void EnsureWorkbenchMounted();
+	void UnmountWorkbench();
+
+	TSharedPtr<SSoftContactWorkbench> Workbench;
+	TWeakObjectPtr<ASoftContactDemoStage> BoundStage;
 };

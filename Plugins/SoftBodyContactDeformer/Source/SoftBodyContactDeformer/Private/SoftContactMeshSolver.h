@@ -1,5 +1,6 @@
 #pragma once
 #include "SoftContactTypes.h"
+#include "SoftContactShapeQuery.h"
 // Adapted from the supplied HeroBody16 contact solver, C++17.
 // 全身 v014，接触数据与 C 接口第 1 版。只依赖 C++17 标准库。长度均为世界毫米。
 // 一个角色一个 Solver，静息编号不变。每次 solve 都从输入的当前姿势计算，允许倒放和跳帧。
@@ -350,6 +351,8 @@ class Solver {
     std::vector<Support> supports;
     int cycle=0;
     bool hadPrior=false;
+    unsigned pendingMoved=0x3fffu;
+    bool baselineReady=false;
 
     /** 按原面号顺序求一个点的朝向。跨区共用的点只发布一次，四个查询线程可同时读取。 */
     Vec direction(int i) {
@@ -1033,14 +1036,8 @@ public:
         }
     }
 
-    /** 求当前姿势的全身接触。
-     * Args:
-     *   xyz[N,3] 为骨架及基础修形后位置，previous 为可空的同姿专用修正，total 接收合计位移。
-     * Returns:
-     *   产生有效压力的点面及近贴点对数量。total 已含 previous，请相对 xyz 只加一次。
-     */
-    int solve(const double* xyz, const double* previous, double* total,
-        const TArray<FSoftContactColliderDesc>& objects, double floorMM, int& hits) {
+    /** 仅准备未变形蒙皮基线（推进 cycle、更新 pos、包围盒与 14 扇区 BVH 粗盒），供防穿模限位安全查询，不产生回环反馈。 */
+    void prepare_baseline(const double* xyz) {
         using namespace detail;
         if(++cycle==std::numeric_limits<int>::max()) {
             for(int i=0;i<n;++i)normalState[i].store(0,std::memory_order_relaxed);
@@ -1048,21 +1045,13 @@ public:
         }
         unsigned moved=firstSolve?0x3fffu:0u;
         firstSolve=false;
-        if(previous) {
-            for(int i=0;i<n;++i)
-                base[i]=capped(read(previous+3*i)*ramp((1.-mat[i].x)/.15),mat[i].z);
-        } else if(hadPrior) std::fill(base.begin(),base.end(),Vec{});
-        hadPrior=previous!=nullptr;
-        // 按静息片保存点序。位置与上一帧完全一致才复用，允许乱序、回跳和自由摆姿。
         for (int i=0;i<n;++i) {
             Vec current=read(xyz+3*i);
-            if(previous)current+=base[i];
             if(pos[i].x!=current.x || pos[i].y!=current.y || pos[i].z!=current.z) {
                 moved|=1u<<sector(region[i]);
                 pos[i]=current;
             }
         }
-        // 更新粗盒。各块只读本姿势的真实顶点，一级网格无需假设静息包围盒仍能包住变形。
         for(int a=0;a<14;++a) {
             if(moved&(1u<<a)) {
                 bounds[a]={};
@@ -1070,6 +1059,273 @@ public:
             }
             if(moved&targetMask[a])surfaces[a].refit_cells(pos);
         }
+        pendingMoved|=moved;
+        baselineReady=true;
+    }
+
+    /** 估算薄肢段局部厚度 T（mm），用于薄前臂/手腕等部位防穿背限位 Lthin <= 0.35 * T。 */
+    double estimate_limb_thickness_mm(int sec, Vec p, Vec outward) {
+        using namespace detail;
+        const int k = kind(sec);
+        // Torso & head are thick volumes; thin-limb thickness guard applies to arms/legs/hands/feet
+        if (k <= 1 || sec < 0 || sec >= 14 || surfaces[sec].ids.empty()) return 50.0;
+        // Probe along -outward inside the same limb sector to find the opposing back surface
+        const double maxSpan = (k == 4 || k == 7) ? 45.0 : (k == 3) ? 85.0 : 140.0;
+        const Vec probe = p - outward * maxSpan;
+        Hit backHit{maxSpan * maxSpan};
+        nearest(surfaces[sec], 0, probe, backHit);
+        if (backHit.tri >= 0) {
+            const Quad& q = faces[backHit.tri/2];
+            const int tk = backHit.tri%2;
+            const Vec w = backHit.bary;
+            const Vec nb = unit(direction(q[0])*w.x + direction(q[tk+1])*w.y + direction(q[tk+2])*w.z);
+            if (dot(nb, outward) < -0.25) {
+                const double T = std::abs(dot(p - backHit.point, outward));
+                if (T > 4.0) return std::clamp(0.35 * T, 2.0, 50.0);
+            }
+        }
+        // Fallback conservative limb thickness limit if opposing face was outside search
+        return (k == 4) ? 8.0 : (k == 3) ? 14.0 : (k == 2) ? 20.0 : 28.0;
+    }
+
+    /** 在未变形 14 扇区 BVH 上执行外部刚体（球/胶囊/圆角盒）精确三角面最小 SDF 查询。 */
+    bool query_external_shape(const FSoftContactColliderDesc& descCS, double maxMM, double safeRatio, double floorMM,
+        TArray<FSoftSurfaceHit>& outHits, FSoftSurfaceHit& outDeepest, FSoftSurfaceHit& outBinding) {
+        using namespace detail;
+        outHits.Reset();
+        outDeepest = FSoftSurfaceHit{};
+        outBinding = FSoftSurfaceHit{};
+        if (!baselineReady) return false;
+        SoftShapeQuery::FShapeMM shape;
+        if (!SoftShapeQuery::FShapeMM::FromDescCS(descCS, shape)) return false;
+
+        const double pad = shape.BoundingRadius + 3.0;
+        Box qBox;
+        qBox.lo = {shape.Center.X - pad, shape.Center.Y - pad, shape.Center.Z - pad};
+        qBox.hi = {shape.Center.X + pad, shape.Center.Y + pad, shape.Center.Z + pad};
+
+        double bestDepth = -1e18;
+        double bestExcess = -1e18;
+
+        auto inspectTri = [&](int sec, int faceId, int triSlot, int v0, int v1, int v2) {
+            const FVector3d A(pos[v0].x, pos[v0].y, pos[v0].z);
+            const FVector3d B(pos[v1].x, pos[v1].y, pos[v1].z);
+            const FVector3d C(pos[v2].x, pos[v2].y, pos[v2].z);
+            FVector3d pt, bary, grad;
+            const double phi = SoftShapeQuery::MinPhiOnTriangle(shape, A, B, C, pt, bary, grad);
+            if (phi >= 0.5) return; // outside contact band
+
+            const Vec n0 = direction(v0), n1 = direction(v1), n2 = direction(v2);
+            const Vec outN = unit(n0 * bary.X + n1 * bary.Y + n2 * bary.Z);
+            const FVector3d outN3(outN.x, outN.y, outN.z);
+            const double depth = -phi;
+            // Interpolate material capacity (strict conservative minimum across triangle vertices)
+            const auto matCap = [&](int v) -> double {
+                if (mobility[v] <= 0.0) return 0.0;
+                return (floorMM > 0.0 && mat[v].x < 0.72) ? std::max(mat[v].z, floorMM) : mat[v].z;
+            };
+            const double localCap = std::min({matCap(v0), matCap(v1), matCap(v2)});
+            const double lThin = estimate_limb_thickness_mm(sec, {pt.X, pt.Y, pt.Z}, outN);
+            const double allow = std::min({safeRatio * localCap, maxMM, lThin});
+            const double excess = depth - allow;
+
+            // Separation direction pushes the collider OUT along -grad (usually aligned with skin outward normal)
+            FVector3d sepDir = (-grad).GetSafeNormal();
+            if ((sepDir | outN3) < -0.15) sepDir = outN3;
+
+            FSoftSurfaceHit hit;
+            hit.ProbeId = INDEX_NONE;
+            hit.Sector = sec;
+            hit.TriId = 2 * faceId + triSlot;
+            hit.Bary = bary;
+            hit.PointMM = pt;
+            hit.Outward = outN3;
+            hit.SeparationDir = sepDir;
+            hit.SignedDepthMM = std::max(0.0, depth);
+            hit.LocalMM = localCap;
+            hit.AllowMM = allow;
+            hit.ExcessMM = excess;
+
+            if (depth > 0.0 || excess > -0.5) {
+                outHits.Add(hit);
+            }
+            if (depth > bestDepth) { bestDepth = depth; outDeepest = hit; }
+            if (excess > bestExcess) { bestExcess = excess; outBinding = hit; }
+        };
+
+        auto traverse = [&](auto&& self, Tree& tree, int sec, int nodeIdx) -> void {
+            const auto& node = tree.nodes[nodeIdx];
+            if (!node.box.touches(qBox)) return;
+            if (node.cell >= 0 && tree.state[node.cell].load(std::memory_order_acquire) != 2)
+                refine(tree, node.cell);
+            if (node.right < 0) {
+                for (int j = node.first; j < node.stop; ++j) {
+                    const int f = tree.ids[j];
+                    if (!faceBounds[f].touches(qBox)) continue;
+                    const Quad& q = faces[f];
+                    inspectTri(sec, f, 0, q[0], q[1], q[2]);
+                    if (q[2] != q[3]) inspectTri(sec, f, 1, q[0], q[2], q[3]);
+                }
+                return;
+            }
+            self(self, tree, sec, nodeIdx + 1);
+            self(self, tree, sec, node.right);
+        };
+
+        for (int sec = 0; sec < 14; ++sec) {
+            if (surfaces[sec].ids.empty() || !surfaces[sec].nodes[0].box.touches(qBox)) continue;
+            traverse(traverse, surfaces[sec], sec, 0);
+        }
+        return !outHits.IsEmpty();
+    }
+
+    /** 在未变形 14 扇区 BVH 上查询单个手部/前臂探针与所有合法目标扇区的最近接触与超限额。 */
+    bool query_probe_targets(int probeSolverId, const FVector3d& probePosMM, int probeSector, const FVector3d& probeRestMM,
+        double selfMaxMM, double safeRatio, FSoftSurfaceHit& outWorst) {
+        using namespace detail;
+        outWorst = FSoftSurfaceHit{};
+        if (!baselineReady || probeSector < 0 || probeSector >= 14) return false;
+        const Vec p{probePosMM.X, probePosMM.Y, probePosMM.Z};
+        const Vec pRest{probeRestMM.X, probeRestMM.Y, probeRestMM.Z};
+        bool found = false;
+        double worstExcess = -1e18;
+
+        for (int b = 0; b < 14; ++b) {
+            if (!allowed(probeSector, b) || surfaces[b].ids.empty()) continue;
+            const double searchR = std::max(reach[kind(b)], selfMaxMM + 16.0);
+            const double searchR2 = searchR * searchR;
+            if (surfaces[b].nodes[0].box.distance2(p) > searchR2) continue;
+
+            Hit hit{searchR2};
+            nearest(surfaces[b], 0, p, hit);
+            if (hit.tri < 0) continue;
+
+            // Evaluate raw hit, and on slender arms also check 2-step smooth-normal projection (keep stricter constraint)
+            auto evalHit = [&](const Hit& h) -> bool {
+                const Quad& q = faces[h.tri/2];
+                const int tk = h.tri%2;
+                const int x = q[0], y = q[tk+1], z = q[tk+2];
+                const Vec t = h.bary;
+                const Vec nt = unit(direction(x)*t.x + direction(y)*t.y + direction(z)*t.z);
+                const double signedDepth = dot(h.point - p, nt);
+                if (signedDepth <= -2.0) return false;
+                const Vec bind = rest[x]*t.x + rest[y]*t.y + rest[z]*t.z;
+                const double safe = guard(probeSector, b, pRest, bind, heightScale);
+                if (safe <= 0.02) return false; // Anatomical fold root excluded cleanly
+
+                const double targetCap = mat[x].z * t.x + mat[y].z * t.y + mat[z].z * t.z;
+                const double localCap = safe * targetCap;
+                const double lThin = estimate_limb_thickness_mm(b, h.point, nt);
+                const double allow = std::min({safeRatio * localCap, selfMaxMM, lThin});
+                const double excess = signedDepth - allow;
+                if (excess > worstExcess) {
+                    worstExcess = excess;
+                    outWorst.ProbeId = probeSolverId;
+                    outWorst.Sector = b;
+                    outWorst.TriId = h.tri;
+                    outWorst.Bary = FVector3d(t.x, t.y, t.z);
+                    outWorst.PointMM = FVector3d(h.point.x, h.point.y, h.point.z);
+                    outWorst.Outward = FVector3d(nt.x, nt.y, nt.z);
+                    outWorst.SeparationDir = FVector3d(nt.x, nt.y, nt.z);
+                    outWorst.SignedDepthMM = std::max(0.0, signedDepth);
+                    outWorst.LocalMM = localCap;
+                    outWorst.AllowMM = allow;
+                    outWorst.ExcessMM = excess;
+                    found = true;
+                }
+                return true;
+            };
+
+            evalHit(hit);
+            if (kind(b) == 2 || kind(b) == 3) {
+                Hit smooth = hit;
+                for (int step = 0; step < 2; ++step) {
+                    const Quad& q = faces[smooth.tri/2];
+                    const int tk = smooth.tri%2;
+                    const Vec w = smooth.bary;
+                    const Vec axis = unit(direction(q[0])*w.x + direction(q[tk+1])*w.y + direction(q[tk+2])*w.z);
+                    const double dist = dot(smooth.point - p, axis);
+                    if (dist <= 0.1) break;
+                    Vec proj = p + axis * dist;
+                    proj += (proj - smooth.point) * 0.45;
+                    const double off = norm2(proj - smooth.point);
+                    if (off < 1e-6) break;
+                    Hit next{off + 1e-10};
+                    nearest(surfaces[b], 0, proj, next);
+                    if (next.tri < 0) break;
+                    smooth = next;
+                    smooth.d2 = norm2(p - smooth.point);
+                }
+                if (smooth.tri != hit.tri) evalHit(smooth);
+            }
+        }
+        return found;
+    }
+
+    /** 严格模式变形后表面微间隙门禁（0.1 mm 正间隙分离 + protect 防翻面复查，最多 2 轮）。 */
+    double strict_surface_gate(const TArray<FSoftContactColliderDesc>& objects, double floorMM) {
+        using namespace detail;
+        double maxResidual = 0.0;
+        if (objects.IsEmpty()) return 0.0;
+        constexpr double ClearanceMM = 0.10;
+        for (int pass = 0; pass < 2; ++pass) {
+            bool adjusted = false;
+            maxResidual = 0.0;
+            for (const auto& obj : objects) {
+                if (obj.Strength <= 0.f) continue;
+                SoftShapeQuery::FShapeMM shape;
+                if (!SoftShapeQuery::FShapeMM::FromDescCS(obj, shape)) continue;
+                const double pad = shape.BoundingRadius + 12.0;
+                const Vec c{shape.Center.X, shape.Center.Y, shape.Center.Z};
+                for (int i : affected) {
+                    if (mobility[i] <= 0.0) continue;
+                    const Vec cur = pos[i] + extra[i];
+                    if (norm2(cur - c) > pad * pad) continue;
+                    FVector3d grad;
+                    const double phi = shape.EvalPhiAndGrad(FVector3d(cur.x, cur.y, cur.z), grad);
+                    const double pen = -(phi - ClearanceMM);
+                    if (pen > 0.0) {
+                        const Vec g{grad.X, grad.Y, grad.Z};
+                        const Vec nOut = direction(i);
+                        if (-dot(g, nOut) <= 0.05) continue;
+                        const double cap = (floorMM > 0.0 && mat[i].x < 0.72) ? std::max(mat[i].z, floorMM) : mat[i].z;
+                        const Vec nextExtra = capped(base[i] + extra[i] + g * pen, cap) - base[i];
+                        const Vec finalP = pos[i] + nextExtra;
+                        FVector3d g2;
+                        const double rem = std::max(0.0, -shape.EvalPhiAndGrad(FVector3d(finalP.x, finalP.y, finalP.z), g2));
+                        maxResidual = std::max(maxResidual, rem);
+                        if (norm2(nextExtra - extra[i]) > 1e-8) {
+                            extra[i] = nextExtra;
+                            adjusted = true;
+                        }
+                    }
+                }
+            }
+            if (!adjusted) break;
+            protect();
+        }
+        return maxResidual;
+    }
+
+    /** 在已准备好的未变形基线上求解全身与外部物体接触。 */
+    int solve_prepared(const double* previous, double* total,
+        const TArray<FSoftContactColliderDesc>& objects, double floorMM, int& hits, bool bStrictSurface, double* outResidualMM) {
+        using namespace detail;
+        unsigned moved = pendingMoved;
+        pendingMoved = 0u;
+        if(previous) {
+            for(int i=0;i<n;++i) {
+                base[i]=capped(read(previous+3*i)*ramp((1.-mat[i].x)/.15),mat[i].z);
+                pos[i]+=base[i];
+            }
+            moved=0x3fffu;
+            for(int a=0;a<14;++a) {
+                bounds[a]={};
+                for(int i:samples[a])bounds[a].add(pos[i]);
+                surfaces[a].refit_cells(pos);
+            }
+        } else if(hadPrior) std::fill(base.begin(),base.end(),Vec{});
+        hadPrior=previous!=nullptr;
         for(int i:affected) {
             marked[i]=0;
             extra[i]={};
@@ -1352,6 +1608,11 @@ public:
             }
             protect();
         }
+        double strictResidual = 0.0;
+        if (bStrictSurface && hits > 0) {
+            strictResidual = strict_surface_gate(objects, floorMM);
+        }
+        if (outResidualMM) *outResidualMM = strictResidual;
         // 专用胸腿位移存在时保留它的全部数值。其它帧只回写本次受力范围。
         if(previous) {
             for(int i=0;i<n;++i) {
@@ -1371,6 +1632,12 @@ public:
         }
         return contacts;
     }
+
+    int solve(const double* xyz, const double* previous, double* total,
+        const TArray<FSoftContactColliderDesc>& objects, double floorMM, int& hits, bool bStrictSurface = false, double* outResidualMM = nullptr) {
+        prepare_baseline(xyz);
+        return solve_prepared(previous, total, objects, floorMM, hits, bStrictSurface, outResidualMM);
+    }
 };
 } // namespace SoftMesh
 
@@ -1381,6 +1648,8 @@ class FSoftContactMeshSolver
     TArray<FSoftContactColliderDesc> PreviousObjects;
     int PreviousContacts=-1,PreviousHits=0;
     double PreviousFloor=0;
+    bool PreviousStrict=false;
+    double PreviousResidual=0.0;
     static bool SameCollider(const FSoftContactColliderDesc& A,const FSoftContactColliderDesc& B){
         return A.Shape==B.Shape && A.Center==B.Center && A.AxisX==B.AxisX && A.AxisY==B.AxisY &&
             A.AxisZ==B.AxisZ && A.HalfExtents==B.HalfExtents && A.Radius==B.Radius &&
@@ -1400,11 +1669,34 @@ public:
         for(int I:L.SolverToRepRenderVertex) Box+=L.RestPositions[I];
         Init(L,FMath::Max(.001,FMath::Max(double(Box.GetSize().Z),L.ReferenceHeightCm)/165.));
     }
+    bool PrepareBaseline(const FSoftContactLodData& L, const TArray<FVector3f>& Skin) {
+        if (!Core || Skin.Num() != L.NumVertices) return false;
+        bool bChanged = PreviousContacts < 0;
+        for (int I = 0; I < L.Regions.Num(); ++I) {
+            const FVector3f P = Skin[L.SolverToRepRenderVertex[I]];
+            const double Bx = -P.Y * 10., By = -P.X * 10., Bz = P.Z * 10.;
+            if (XYZ[I * 3] != Bx || XYZ[I * 3 + 1] != By || XYZ[I * 3 + 2] != Bz) {
+                XYZ[I * 3] = Bx; XYZ[I * 3 + 1] = By; XYZ[I * 3 + 2] = Bz;
+                bChanged = true;
+            }
+        }
+        Core->prepare_baseline(XYZ.GetData());
+        if (bChanged) PreviousContacts = -1;
+        return true;
+    }
+    bool QueryExternal(const FSoftContactColliderDesc& DescCS, double MaxMM, double SafeRatio, double FloorMM,
+        TArray<FSoftSurfaceHit>& OutHits, FSoftSurfaceHit& OutDeepest, FSoftSurfaceHit& OutBinding) {
+        return Core && Core->query_external_shape(DescCS, MaxMM, SafeRatio, FloorMM, OutHits, OutDeepest, OutBinding);
+    }
+    bool QueryProbe(int32 ProbeSolverId, const FVector3d& ProbePosMM, int32 ProbeSector, const FVector3d& ProbeRestMM,
+        double SelfMaxMM, double SafeRatio, FSoftSurfaceHit& OutHit) {
+        return Core && Core->query_probe_targets(ProbeSolverId, ProbePosMM, ProbeSector, ProbeRestMM, SelfMaxMM, SafeRatio, OutHit);
+    }
     int Solve(const FSoftContactLodData& L,const TArray<FVector3f>& Skin,const TArray<FSoftContactColliderDesc>& Objects,
-        const FSoftContactSolverSettings& Settings,TArray<FVector4f>& Deltas,int& Hits,float& Peak){
-        // The generic solver is pose based. Reuse output only on bit-identical inputs.
+        const FSoftContactSolverSettings& Settings,TArray<FVector4f>& Deltas,int& Hits,float& Peak,
+        bool bStrictSurface = false, double* OutResidualMM = nullptr){
         double Floor=Settings.bUseExternalSoftFloor?10.*Settings.MinSoftTissueDepthCm:0.;
-        bool Reuse=!L.bHero && PreviousContacts>=0 && Floor==PreviousFloor && Objects.Num()==PreviousObjects.Num();
+        bool Reuse=!L.bHero && PreviousContacts>=0 && Floor==PreviousFloor && bStrictSurface==PreviousStrict && Objects.Num()==PreviousObjects.Num();
         for(int I=0;Reuse && I<Objects.Num();++I)Reuse=SameCollider(Objects[I],PreviousObjects[I]);
         for(int I=0;I<L.Regions.Num();++I){
             FVector3f P=Skin[L.SolverToRepRenderVertex[I]];
@@ -1412,9 +1704,10 @@ public:
             XYZ[I*3]=-P.Y*10.;XYZ[I*3+1]=-P.X*10.;XYZ[I*3+2]=P.Z*10.;
         }
         if(!Reuse){
-            PreviousContacts=Core->solve(XYZ.GetData(),nullptr,Output.GetData(),Objects,Floor,Hits);
-            PreviousHits=Hits;PreviousFloor=Floor;PreviousObjects=Objects;
+            PreviousContacts=Core->solve(XYZ.GetData(),nullptr,Output.GetData(),Objects,Floor,Hits,bStrictSurface,&PreviousResidual);
+            PreviousHits=Hits;PreviousFloor=Floor;PreviousStrict=bStrictSurface;PreviousObjects=Objects;
         }
+        if (OutResidualMM) *OutResidualMM = PreviousResidual;
         Hits=PreviousHits;
         int Count=PreviousContacts;
         Deltas.SetNumZeroed(L.NumVertices);
